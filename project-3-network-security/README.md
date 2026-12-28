@@ -2,8 +2,7 @@
 
 Part of the **Enterprise Security Homelab** series. This project takes a flat lab network and segments it into isolated zones behind a pfSense firewall/router, then enforces least-privilege traffic policy and adds network-based threat detection.
 
-> **Status:** Phase 1 complete (network segmentation). Phase 2 (firewall least-privilege) and Phase 3 (IDS/IPS) in progress.
-
+> **Status:** Phases 1-2 complete (segmentation + least-privilege firewall). Phase 3 (IDS/IPS) in progress.
 ---
 
 ## Why this project
@@ -114,6 +113,67 @@ Each host reaches its own gateway and the internet (routing + NAT confirmed end-
 - A firewall rule that is correct but shows **0 states** means the traffic is not even reaching that interface, so the problem is Layer 1/2 (the virtual wiring), not the firewall.
 - Reading the **MAC address (OUI)** tells you who is *really* answering an IP. A duplicate IP gives non-deterministic symptoms: it can fail on one host and work on another depending on which device wins the ARP race.
 
+## Phase 2 - Firewall Least-Privilege
+
+Replaced the temporary allow-all rules from Phase 1 with explicit least-privilege policy, then proved segment isolation with evidence. The goal: a compromised host in one zone cannot move laterally to another.
+
+### Design intent
+
+I designed the rules thinking in least-privilege instead of allow-all following the zero trust architecture. The user segment is not reaching the server for least-privilege reasons, for example, a compromised user cannot jump to a server. A server should never establish connections to a user because normal traffic is always started by the client (the user asks the server, not the server asking the user). A server reaching out to a user is abnormal and usually means it is compromised, so blocking it stops an attacker that landed on a server from reaching the users. 
+
+### Policy matrix (who can initiate a connection)
+
+pfSense is stateful, so only the initiating direction needs a rule; return traffic for an allowed connection is permitted automatically.
+
+| From \ To | Admin | User | Server | Internet |
+| --- | --- | --- | --- | --- |
+| **Admin** | - | allow | allow | allow |
+| **User** | deny | - | deny | allow |
+| **Server** | deny | deny | - | allow |
+
+### Rules applied per interface
+
+- **LANUSER:** block to LANADMIN net, block to LANSERVER net, pass to any (internet). Ordered block-first so the internet rule does not shadow the blocks.
+- **LANSERVER:** block to LANADMIN net, block to LANUSER net, pass to any. Servers reach the internet (updates, DNS forwarding) but cannot initiate toward clients.
+- **LANADMIN:** broad access retained (management segment).
+
+![LANUSER least-privilege rules](screenshots/08-fw-rules-lanuser.png)
+![LANSERVER least-privilege rules](screenshots/09-fw-rules-lanserver.png)
+
+### Verification
+
+The same target (the Domain Controller) proves least-privilege: the attacker is blocked, the admin is allowed.
+
+| Source | Target | Expected | Result |
+| --- | --- | --- | --- |
+| Kali (User) | DC - 10.10.30.10 | Blocked | 100% loss (blocked) |
+| Kali (User) | WS01 - 10.10.10.101 | Blocked | 100% loss (blocked) |
+| Kali (User) | Internet - 8.8.8.8 | Allow | Success |
+| WS01 (Admin) | DC - 10.10.30.10 | Allow | Success |
+| DC (Server) | Internet - 8.8.8.8 | Allow | Success |
+
+![Kali isolation test](screenshots/10-isolation-test-kali.png)
+![Admin access to DC preserved](screenshots/11-admin-to-dc-allowed.png)
+![DC reaches internet](screenshots/12-dc-internet.png)
+
+### Firewall rules that looked correct but matched nothing (Phase 2)
+
+**Symptom:** the first LANUSER rule set showed 0 states and did not block or allow as intended.
+
+**Diagnostic path:**
+
+1. **"address" vs "net":** the source was set to "LANUSER address" - the interface IP (10.10.20.1) - not the client. Traffic from Kali (10.10.20.100) matched no rule, so it fell through to the implicit deny. A correct-looking rule with 0 states means traffic is not matching it.
+2. **Destination scope:** block destinations were set to the interface "address" (the gateway only), not the subnet, so hosts like the DC at .10 were still reachable.
+3. **Protocol:** blocks were set to TCP only, leaving ICMP (ping) and UDP (DNS) unblocked.
+4. **"WAN address" is not the internet:** the internet rule pointed at the pfSense WAN IP, not any external destination.
+
+**Fix:** sources and destinations set to "net" (the subnet), protocol set to any, the internet rule destination set to any, with block rules ordered above the allow.
+
+**Takeaways:**
+
+- The address in the Firewall Rules is not the same as the network.
+- pfSense rules are top-down, a correct rule with 0 states = the traffic is not touching that rule.
+
 ---
 
 ## Tech Stack
@@ -129,7 +189,7 @@ Each host reaches its own gateway and the internet (routing + NAT confirmed end-
 ## Roadmap
 
 - [x] **Phase 1 - Segmentation:** isolated Admin/User/Server zones, pfSense routing, per-segment DHCP/DNS
-- [ ] **Phase 2 - Firewall least-privilege:** replace temporary allow rules with explicit allow/deny policy (e.g. User to internet only, no access to Server); verify isolation
+- [x] **Phase 2 - Firewall least-privilege:** replaced temporary allow rules with explicit allow/deny policy; verified isolation (User cannot reach Server or Admin)
 - [ ] **Phase 3 - IDS/IPS:** deploy network threat detection (Suricata/Snort) and validate against test traffic
 
 ---
